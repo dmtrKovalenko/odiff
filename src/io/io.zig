@@ -519,10 +519,11 @@ test "mixed-case PNG output still writes a PNG" {
     var pixels = [_]u32{0xffffffff};
     const img = Image{ .data = &pixels, .len = 1, .width = 1, .height = 1 };
     const io = std.testing.io;
-    try tmp.dir.writeFile(io, .{ .sub_path = "diff.PnG", .data = "old" });
-    const path = try tmp.dir.realPathFileAlloc(io, "diff.PnG", std.testing.allocator);
+    const name = "diff.pNG";
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "old" });
+    const path = try tmp.dir.realPathFileAlloc(io, name, std.testing.allocator);
     defer std.testing.allocator.free(path);
     try saveImage(img, path);
     var buf: [8]u8 = undefined;
-    try std.testing.expectEqualStrings("\x89PNG\r\n\x1a\n", try tmp.dir.readFile(io, "diff.PnG", &buf));
+    try std.testing.expectEqualStrings("\x89PNG\r\n\x1a\n", try tmp.dir.readFile(io, name, &buf));
 }
