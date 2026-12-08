@@ -15,6 +15,14 @@ pub fn build(b: *std.Build) !void {
     build_options.addOption([]const u8, "version", manifest.version);
     const build_options_mod = build_options.createModule();
 
+    // Kept out of build_options so that changing the seed rebuilds only the tests.
+    const differential_seed = b.option(u64, "differential-seed", "Seed for the random-image differential test (default: fixed)") orelse 0x0D1FF;
+    const differential_iterations = b.option(u32, "differential-iterations", "Number of random image pairs the differential test checks (default: 2000)") orelse 2000;
+    const test_options = b.addOptions();
+    test_options.addOption(u64, "differential_seed", differential_seed);
+    test_options.addOption(u32, "differential_iterations", differential_iterations);
+    const test_options_mod = test_options.createModule();
+
     const lib_mod, const exe = buildOdiff(b, target, optimize, dynamic, build_options_mod);
     b.installArtifact(exe);
 
@@ -43,6 +51,7 @@ pub fn build(b: *std.Build) !void {
         "src/test_io_tiff.zig",
         "src/test_avx.zig",
         "src/test_io_webp.zig",
+        "src/test_differential.zig",
     };
 
     const integration_tests_pure_zig = [_][]const u8{
@@ -69,6 +78,7 @@ pub fn build(b: *std.Build) !void {
                 }),
             });
             integration_test.root_module.addImport("build_options", build_options_mod);
+            integration_test.root_module.addImport("test_options", test_options_mod);
             integration_test.root_module.linkLibrary(root_lib);
             linkDeps(b, target, optimize, dynamic, integration_test.root_module);
 
