@@ -39,7 +39,7 @@ export type ODiffResult =
       reason: "pixel-diff";
       /** Amount of different pixels */
       diffCount: number;
-      /** Percentage of different pixels in the whole image */
+      /** Unrounded percentage of different pixels in the whole image. Equal to `100 * diffCount / (width * height)`. */
       diffPercentage: number;
       /** Individual line indexes containing different pixels. Guaranteed to be ordered and distinct.  */
       diffLines?: number[];

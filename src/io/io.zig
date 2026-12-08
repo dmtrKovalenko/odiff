@@ -263,21 +263,6 @@ fn loadImageFromBuffer(
     };
 }
 
-/// Whether two image files of a supported format hold exactly the same bytes.
-/// Such images have the same pixels, so there is no need to decode them.
-/// A false result says nothing about the images.
-pub fn filesHaveSameBytes(path_a: []const u8, path_b: []const u8) bool {
-    if (ImageFormat.fromExtension(std.fs.path.extension(path_a)) == null) return false;
-    if (ImageFormat.fromExtension(std.fs.path.extension(path_b)) == null) return false;
-
-    const file_a = MemoryMappedFile.open(path_a) catch return false;
-    defer file_a.close();
-    const file_b = MemoryMappedFile.open(path_b) catch return false;
-    defer file_b.close();
-
-    return file_a.data.len == file_b.data.len and std.mem.eql(u8, file_a.data, file_b.data);
-}
-
 pub const TwoImagesResult = struct {
     base: Image,
     compare: Image,

@@ -56,10 +56,11 @@ const ResponseWriter = struct {
         diff_count: u64,
         diff_percentage: f64,
     ) !void {
-        var buf: [512]u8 = undefined;
+        // Full f64 decimal form can be up to 347 bytes; keep headroom for the rest of the object.
+        var buf: [1024]u8 = undefined;
         const response = try std.fmt.bufPrint(
             &buf,
-            "{{\"requestId\":{d},\"match\":false,\"reason\":\"pixel-diff\",\"diffCount\":{d},\"diffPercentage\":{d:.2}}}\n",
+            "{{\"requestId\":{d},\"match\":false,\"reason\":\"pixel-diff\",\"diffCount\":{d},\"diffPercentage\":{d}}}\n",
             .{ request_id.integer, diff_count, diff_percentage },
         );
         try self.writeAll(response);
@@ -81,7 +82,7 @@ const ResponseWriter = struct {
         const writer = &response.writer;
 
         try writer.print(
-            "{{\"requestId\":{d},\"match\":false,\"reason\":\"pixel-diff\",\"diffCount\":{d},\"diffPercentage\":{d:.2}",
+            "{{\"requestId\":{d},\"match\":false,\"reason\":\"pixel-diff\",\"diffCount\":{d},\"diffPercentage\":{d}",
             .{ request_id.integer, diff_count, diff_percentage },
         );
 
@@ -513,18 +514,6 @@ pub fn runServerMode(allocator: std.mem.Allocator, io: std.Io) !void {
             }
         else
             false;
-
-        // Byte-identical files need no decoding
-        if (!compare_buffers) {
-            const base_value = obj.get("base");
-            const compare_value = obj.get("compare");
-            if (base_value != null and compare_value != null and base_value.? == .string and compare_value.? == .string and
-                odiff.io.filesHaveSameBytes(base_value.?.string, compare_value.?.string))
-            {
-                try response_writer.writeMatch(request_id);
-                continue;
-            }
-        }
 
         const images = if (compare_buffers)
             loadImagesFromBuffers(obj, options, &response_writer, request_id, &stdin_reader, allocator) catch continue
