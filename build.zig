@@ -225,15 +225,181 @@ pub fn linkDeps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             },
         }
     } else {
-        Imgz.addToModule(b, module, .{
+        linkBundledDeps(b, target, optimize, module) catch @panic("Failed to link required dependencies, please create an issue on the repo :)");
+    }
+}
+
+/// The image libraries of imgz, with zlib-ng in the place of the zlib that imgz
+/// bundles. Decoding a PNG is mostly inflate, and zlib-ng inflates about 4x faster.
+fn linkBundledDeps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, module: *std.Build.Module) !void {
+    const imgz = b.dependencyFromBuildZig(Imgz, .{ .target = target, .optimize = optimize }).builder;
+    const zlib = buildZlibNg(b, target, optimize);
+    module.linkLibrary(zlib);
+
+    const spng = try Imgz.Spng.get(imgz, target, optimize, .{}, .{ .libz = .custom });
+    spng.root_module.linkLibrary(zlib);
+    module.linkLibrary(spng);
+
+    const jpeg = try Imgz.JpegTurbo.get(imgz, target, optimize, .{});
+    module.linkLibrary(jpeg);
+
+    const webp = try Imgz.Webp.get(imgz, target, optimize, .{}, .{ .libjpeg_turbo = .custom });
+    webp.root_module.linkLibrary(jpeg);
+    module.linkLibrary(webp);
+
+    const tiff = try Imgz.Tiff.get(imgz, target, optimize, .{}, .{
+        .libjpeg_turbo = .custom,
+        .libwebp = .custom,
+        .libz = .custom,
+    });
+    tiff.root_module.linkLibrary(zlib);
+    tiff.root_module.linkLibrary(webp);
+    tiff.root_module.linkLibrary(jpeg);
+    module.linkLibrary(tiff);
+}
+
+/// zlib-ng in zlib compat mode: the API and the names of zlib. The SIMD variants
+/// are picked at run time, so the baseline CPU of the target stays the requirement.
+fn buildZlibNg(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const upstream = b.dependency("zlib_ng", .{});
+    const cpu_arch = target.result.cpu.arch;
+    const os_tag = target.result.os.tag;
+
+    const lib = b.addLibrary(.{
+        .name = "z",
+        .linkage = .static,
+        .root_module = b.createModule(.{
             .target = target,
             .optimize = optimize,
-            .jpeg_turbo = .{},
-            .spng = .{},
-            .tiff = .{},
-            .webp = .{},
-        }) catch @panic("Failed to link required dependencies, please create an issue on the repo :)");
+            .link_libc = true,
+        }),
+    });
+    const mod = lib.root_module;
+
+    // The headers that the cmake build of zlib-ng generates
+    const io = b.graph.io;
+    const read = struct {
+        fn read(builder: *std.Build, io_: std.Io, path: std.Build.LazyPath) []const u8 {
+            return std.Io.Dir.cwd().readFileAlloc(io_, path.getPath(builder), builder.allocator, .unlimited) catch
+                @panic("Failed to read a zlib-ng header");
+        }
+    }.read;
+    const headers = b.addWriteFiles();
+    const zlib_h = std.mem.replaceOwned(u8, b.allocator, read(b, io, upstream.path("zlib.h.in")), "@ZLIB_SYMBOL_PREFIX@", "") catch @panic("OOM");
+    var zconf_h = read(b, io, upstream.path("zconf.h.in"));
+    if (os_tag != .windows) {
+        zconf_h = std.mem.replaceOwned(u8, b.allocator, zconf_h, "#ifdef HAVE_UNISTD_H", "#if 1") catch @panic("OOM");
     }
+    _ = headers.add("zlib.h", zlib_h);
+    _ = headers.add("zconf.h", zconf_h);
+    _ = headers.add("zlib_name_mangling.h", read(b, io, upstream.path("zlib_name_mangling.h.empty")));
+    mod.addIncludePath(headers.getDirectory());
+    mod.addIncludePath(upstream.path(""));
+    lib.installHeadersDirectory(headers.getDirectory(), "", .{ .include_extensions = &.{ "zlib.h", "zconf.h", "zlib_name_mangling.h" } });
+
+    var flags = std.array_list.Managed([]const u8).init(b.allocator);
+    flags.appendSlice(&.{
+        "-std=c11",
+        "-DZLIB_COMPAT",
+        "-DWITH_OPTIM",
+        "-DWITH_ALL_FALLBACKS",
+        "-DHAVE_ATTRIBUTE_ALIGNED",
+        "-DHAVE_BUILTIN_ASSUME_ALIGNED",
+        "-DHAVE_BUILTIN_CTZ",
+        "-DHAVE_BUILTIN_CTZLL",
+    }) catch @panic("OOM");
+    if (os_tag != .windows) {
+        flags.appendSlice(&.{ "-DHAVE_VISIBILITY_HIDDEN", "-DHAVE_VISIBILITY_INTERNAL", "-D_LARGEFILE64_SOURCE=1" }) catch @panic("OOM");
+    }
+    if (optimize != .Debug) flags.append("-DNDEBUG") catch @panic("OOM");
+
+    // Zig sets the CPU features of each compile itself, so -mavx2 and the like have
+    // no effect. Files that need more than the baseline go into a library for a
+    // target with those features added.
+    const Variant = struct { files: []const []const u8, features: std.Target.Cpu.Feature.Set = .empty };
+    const x86 = std.Target.x86.featureSet;
+    var variants: []const Variant = &.{};
+    switch (cpu_arch) {
+        .aarch64 => {
+            flags.appendSlice(&.{ "-DARM_FEATURES", "-DARM_NEON", "-DARM_NEON_HASLD4", "-DARM_CRC32", "-DARM_CRC32_INTRIN", "-DHAVE_ARM_ACLE_H" }) catch @panic("OOM");
+            if (os_tag == .linux) flags.appendSlice(&.{ "-DHAVE_SYS_AUXV_H", "-DARM_AUXV_HAS_CRC32" }) catch @panic("OOM");
+            variants = &.{
+                .{ .files = &.{ "arch/arm/arm_features.c", "arch/arm/adler32_neon.c", "arch/arm/chunkset_neon.c", "arch/arm/compare256_neon.c", "arch/arm/slide_hash_neon.c" } },
+                .{ .files = &.{"arch/arm/crc32_armv8.c"}, .features = std.Target.aarch64.featureSet(&.{.crc}) },
+            };
+        },
+        .x86_64 => {
+            // No AVX-512 variants: AVX2 is what the tests can run
+            flags.appendSlice(&.{ "-DX86_FEATURES", "-DHAVE_CPUID_GNU", "-DX86_HAVE_XSAVE_INTRIN", "-DX86_SSE2", "-DX86_SSSE3", "-DX86_SSE41", "-DX86_SSE42", "-DX86_PCLMULQDQ_CRC", "-DX86_AVX2" }) catch @panic("OOM");
+            variants = &.{
+                .{ .files = &.{"arch/x86/x86_features.c"}, .features = x86(&.{.xsave}) },
+                .{ .files = &.{ "arch/x86/chunkset_sse2.c", "arch/x86/chorba_sse2.c", "arch/x86/compare256_sse2.c", "arch/x86/slide_hash_sse2.c" } },
+                .{ .files = &.{ "arch/x86/adler32_ssse3.c", "arch/x86/chunkset_ssse3.c" }, .features = x86(&.{.ssse3}) },
+                .{ .files = &.{"arch/x86/chorba_sse41.c"}, .features = x86(&.{.sse4_1}) },
+                .{ .files = &.{"arch/x86/adler32_sse42.c"}, .features = x86(&.{.sse4_2}) },
+                .{ .files = &.{"arch/x86/crc32_pclmulqdq.c"}, .features = x86(&.{ .sse4_2, .pclmul }) },
+                .{ .files = &.{ "arch/x86/slide_hash_avx2.c", "arch/x86/chunkset_avx2.c", "arch/x86/compare256_avx2.c", "arch/x86/adler32_avx2.c" }, .features = x86(&.{ .avx2, .bmi2 }) },
+            };
+        },
+        // The portable C code
+        else => {},
+    }
+
+    mod.addCSourceFiles(.{
+        .root = upstream.path(""),
+        .files = &.{
+            "adler32.c",
+            "compress.c",
+            "cpu_features.c",
+            "crc32.c",
+            "crc32_braid_comb.c",
+            "deflate.c",
+            "deflate_fast.c",
+            "deflate_huff.c",
+            "deflate_medium.c",
+            "deflate_quick.c",
+            "deflate_rle.c",
+            "deflate_slow.c",
+            "deflate_stored.c",
+            "functable.c",
+            "infback.c",
+            "inflate.c",
+            "inftrees.c",
+            "insert_string.c",
+            "insert_string_roll.c",
+            "trees.c",
+            "uncompr.c",
+            "zutil.c",
+            "arch/generic/adler32_c.c",
+            "arch/generic/adler32_fold_c.c",
+            "arch/generic/chunkset_c.c",
+            "arch/generic/compare256_c.c",
+            "arch/generic/crc32_braid_c.c",
+            "arch/generic/crc32_chorba_c.c",
+            "arch/generic/crc32_fold_c.c",
+            "arch/generic/slide_hash_c.c",
+        },
+        .flags = flags.items,
+    });
+    for (variants, 0..) |variant, index| {
+        var query = target.query;
+        query.cpu_features_add.addFeatureSet(variant.features);
+        const variant_lib = b.addLibrary(.{
+            .name = b.fmt("z-variant-{d}", .{index}),
+            .linkage = .static,
+            .root_module = b.createModule(.{
+                .target = if (variant.features.isEmpty()) target else b.resolveTargetQuery(query),
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        variant_lib.root_module.addIncludePath(headers.getDirectory());
+        variant_lib.root_module.addIncludePath(upstream.path(""));
+        variant_lib.root_module.addCSourceFiles(.{ .root = upstream.path(""), .files = variant.files, .flags = flags.items });
+        mod.linkLibrary(variant_lib);
+    }
+
+    return lib;
 }
 
 const build_targets: []const std.Target.Query = &.{
