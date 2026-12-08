@@ -187,11 +187,11 @@ pub const ImageFormat = enum(c_int) {
     webp,
 
     pub fn fromExtension(ext: []const u8) ?ImageFormat {
-        if (std.mem.eql(u8, ext, ".png")) return .png;
-        if (std.mem.eql(u8, ext, ".jpg") or std.mem.eql(u8, ext, ".jpeg")) return .jpg;
-        if (std.mem.eql(u8, ext, ".bmp")) return .bmp;
-        if (std.mem.eql(u8, ext, ".tiff")) return .tiff;
-        if (std.mem.eql(u8, ext, ".webp")) return .webp;
+        if (std.ascii.eqlIgnoreCase(ext, ".png")) return .png;
+        if (std.ascii.eqlIgnoreCase(ext, ".jpg") or std.ascii.eqlIgnoreCase(ext, ".jpeg")) return .jpg;
+        if (std.ascii.eqlIgnoreCase(ext, ".bmp")) return .bmp;
+        if (std.ascii.eqlIgnoreCase(ext, ".tiff")) return .tiff;
+        if (std.ascii.eqlIgnoreCase(ext, ".webp")) return .webp;
         return null;
     }
 
@@ -471,18 +471,59 @@ pub fn saveImage(img: Image, file_path: []const u8) !void {
 ///
 /// Also checkout `saveImage`
 pub fn saveImageWithFormat(img: Image, file_path: []const u8, format: ImageFormat) !void {
+    // Reject unsupported output before opening (and truncating) the destination.
+    if (format != .png) return error.UnsupportedFormat;
+
     const io = std.Io.Threaded.global_single_threaded.io();
     var file = try std.Io.Dir.cwd().createFile(io, file_path, .{
         .truncate = true,
     });
     defer file.close(io);
 
-    switch (format) {
-        .png => try png.save(img, file, io),
-        else => return error.UnsupportedFormat,
-    }
+    try png.save(img, file, io);
 }
 
 pub fn encodePngAlloc(allocator: std.mem.Allocator, img: Image) ![]u8 {
     return png.encodeAlloc(allocator, img);
+}
+
+test "recognize mixed-case extensions without changing explicit format names" {
+    inline for (.{ ".PNG", ".JpG", ".JPEG", ".BmP", ".TIFF", ".WebP" }, .{
+        ImageFormat.png, ImageFormat.jpg, ImageFormat.jpg, ImageFormat.bmp, ImageFormat.tiff, ImageFormat.webp,
+    }) |suffix, format| {
+        try std.testing.expectEqual(format, ImageFormat.fromExtension(suffix));
+    }
+    try std.testing.expect(ImageFormat.fromExtension(".pngx") == null);
+    try std.testing.expect(ImageFormat.fromString("PNG") == null);
+}
+
+test "unsupported output must not truncate an existing file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pixels = [_]u32{0};
+    const img = Image{ .data = &pixels, .len = 1, .width = 1, .height = 1 };
+    const io = std.testing.io;
+    for ([_][]const u8{ "diff.jpg", "diff.JPG", "diff.webp" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "keep" });
+        const path = try tmp.dir.realPathFileAlloc(io, name, std.testing.allocator);
+        defer std.testing.allocator.free(path);
+        try std.testing.expectError(error.UnsupportedFormat, saveImage(img, path));
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqualStrings("keep", try tmp.dir.readFile(io, name, &buf));
+    }
+}
+
+test "mixed-case PNG output still writes a PNG" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pixels = [_]u32{0xffffffff};
+    const img = Image{ .data = &pixels, .len = 1, .width = 1, .height = 1 };
+    const io = std.testing.io;
+    const name = "diff.pNG";
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "old" });
+    const path = try tmp.dir.realPathFileAlloc(io, name, std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    try saveImage(img, path);
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("\x89PNG\r\n\x1a\n", try tmp.dir.readFile(io, name, &buf));
 }
