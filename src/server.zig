@@ -514,6 +514,18 @@ pub fn runServerMode(allocator: std.mem.Allocator, io: std.Io) !void {
         else
             false;
 
+        // Byte-identical files need no decoding
+        if (!compare_buffers) {
+            const base_value = obj.get("base");
+            const compare_value = obj.get("compare");
+            if (base_value != null and compare_value != null and base_value.? == .string and compare_value.? == .string and
+                odiff.io.filesHaveSameBytes(base_value.?.string, compare_value.?.string))
+            {
+                try response_writer.writeMatch(request_id);
+                continue;
+            }
+        }
+
         const images = if (compare_buffers)
             loadImagesFromBuffers(obj, options, &response_writer, request_id, &stdin_reader, allocator) catch continue
         else
