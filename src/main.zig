@@ -38,18 +38,6 @@ pub fn main(init: std.process.Init) !void {
         return try server.runServerMode(allocator, io_backend);
     }
 
-    // Byte-identical files need no decoding
-    if (io.filesHaveSameBytes(args.base_image, args.comp_image)) {
-        if (args.parsable_stdout) {
-            stdout.print("0\n", .{}) catch {};
-        } else {
-            print("Images are identical\n", .{});
-        }
-
-        try stdout.flush();
-        std.process.exit(0);
-    }
-
     // Load images with color decoding strategy based on threshold
     const strategy = io.ColorDecodingStrategy.fromThreshold(args.threshold);
     const load_result = io.loadTwoImages(allocator, args.base_image, args.comp_image, strategy);
