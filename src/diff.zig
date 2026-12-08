@@ -149,75 +149,12 @@ pub const DiffOptions = struct {
     enable_asm: bool = false,
 };
 
-pub fn unrollIgnoreRegions(width: u32, regions: ?[]const IgnoreRegion, allocator: std.mem.Allocator) !?[]u64 {
-    if (regions == null) return null;
-
-    // First, calculate how many line ranges we need
-    var total_lines: usize = 0;
-    for (regions.?) |region| {
-        const num_lines = region.y2 - region.y1 + 1;
-        total_lines += num_lines;
+/// Whether the pixel at (x, y) of the base image lies inside one of the regions.
+/// Both corners of a region are inclusive.
+pub fn isInIgnoreRegion(x: u32, y: u32, regions: []const IgnoreRegion) bool {
+    for (regions) |region| {
+        if (y >= region.y1 and y <= region.y2 and x >= region.x1 and x <= region.x2) return true;
     }
-
-    // Allocate space for all line ranges as u64 (packed start|end)
-    var unrolled = try allocator.alloc(u64, total_lines);
-    var idx: usize = 0;
-
-    // For each region, create a separate range for each row
-    // Pack as: lower 32 bits = start, upper 32 bits = end
-    for (regions.?) |region| {
-        var y = region.y1;
-        while (y <= region.y2) : (y += 1) {
-            const line_start: u64 = (y * width) + region.x1;
-            const line_end: u64 = (y * width) + region.x2;
-            unrolled[idx] = (line_end << 32) | line_start;
-            idx += 1;
-        }
-    }
-
-    return unrolled;
-}
-
-/// Because we unroll the ignore regions there could be easily be hundreds of them if the height of a region is large
-pub fn isInIgnoreRegion(offset: u32, regions: ?[]const u64) bool {
-    if (regions == null) return false;
-
-    const regions_slice = regions.?;
-    const len = regions_slice.len;
-
-    const SIMD_SIZE = comptime std.simd.suggestVectorLength(u64) orelse 4;
-    const simd_end = (len / SIMD_SIZE) * SIMD_SIZE;
-
-    const offset_vec: @Vector(SIMD_SIZE, u32) = @splat(offset);
-
-    var i: usize = 0;
-    while (i < simd_end) : (i += SIMD_SIZE) {
-        const packed_vec: @Vector(SIMD_SIZE, u64) = regions_slice[i..][0..SIMD_SIZE].*;
-
-        const starts: @Vector(SIMD_SIZE, u32) = @truncate(packed_vec);
-        const ends: @Vector(SIMD_SIZE, u32) = @truncate(packed_vec >> @splat(32));
-
-        const ge_mask = offset_vec >= starts;
-        const le_mask = offset_vec <= ends;
-        const in_range_mask = ge_mask & le_mask;
-
-        // If any lane is true, we found a match
-        if (@reduce(.Or, in_range_mask)) {
-            return true;
-        }
-    }
-
-    // Handle remaining regions with scalar code
-    i = simd_end;
-    while (i < len) : (i += 1) {
-        const packed_region = regions_slice[i];
-        const start: u32 = @truncate(packed_region);
-        const end: u32 = @truncate(packed_region >> 32);
-        if (offset >= start and offset <= end) {
-            return true;
-        }
-    }
-
     return false;
 }
 
@@ -260,8 +197,10 @@ pub noinline fn compare(
         diff_cols = try DiffCols.init(allocator, max_width);
     }
 
-    const ignore_regions = try unrollIgnoreRegions(base.width, options.ignore_regions, allocator);
-    defer if (ignore_regions) |regions| allocator.free(regions);
+    const ignore_regions: ?[]const IgnoreRegion = if (options.ignore_regions) |regions|
+        (if (regions.len > 0) regions else null)
+    else
+        null;
 
     const layout_difference = base.width != comp.width or base.height != comp.height;
 
@@ -310,36 +249,102 @@ inline fn processPixelDifference(
     diff_count: *u32,
     diff_lines: ?*DiffLines,
     diff_cols: ?*DiffCols,
-    ignore_regions: ?[]u64,
+    ignore_regions: ?[]const IgnoreRegion,
     max_delta: i64,
     options: DiffOptions,
 ) !void {
-    if (isInIgnoreRegion(@intCast(base_pixel_offset), ignore_regions)) {
-        return;
-    }
-
     const delta = color_delta.calculatePixelColorDeltaSimd(base_color, comp_color);
     if (delta > max_delta) {
-        var is_antialiased = false;
+        recordDifference(base_pixel_offset, comp_pixel_offset, base, comp, diff_output, diff_count, diff_lines, diff_cols, ignore_regions, options);
+    }
+}
 
-        if (options.antialiasing) {
-            is_antialiased = antialiasing.detect(base_pixel_offset, base, comp) or
-                antialiasing.detect(comp_pixel_offset, comp, base);
-        }
+/// Everything that happens to a pixel whose color delta is above the threshold
+inline fn recordDifference(
+    base_pixel_offset: usize,
+    comp_pixel_offset: usize,
+    base: *const Image,
+    comp: *const Image,
+    diff_output: *?Image,
+    diff_count: *u32,
+    diff_lines: ?*DiffLines,
+    diff_cols: ?*DiffCols,
+    ignore_regions: ?[]const IgnoreRegion,
+    options: DiffOptions,
+) void {
+    if (ignore_regions) |regions| {
+        const x: u32 = @intCast(base_pixel_offset % base.width);
+        const y: u32 = @intCast(base_pixel_offset / base.width);
+        if (isInIgnoreRegion(x, y, regions)) return;
+    }
 
-        if (!is_antialiased) {
-            diff_count.* += 1;
-            if (diff_output.*) |*output| {
-                output.setImgColorAtOffset(base_pixel_offset, options.diff_pixel);
-            }
+    if (options.antialiasing) {
+        if (antialiasing.detect(base_pixel_offset, base, comp) or
+            antialiasing.detect(comp_pixel_offset, comp, base)) return;
+    }
 
-            if (diff_lines) |lines| {
-                lines.addLine(@intCast(base_pixel_offset / base.width));
-            }
+    diff_count.* += 1;
+    if (diff_output.*) |*output| {
+        output.setImgColorAtOffset(base_pixel_offset, options.diff_pixel);
+    }
 
-            if (diff_cols) |cols| {
-                cols.addCol(@intCast(base_pixel_offset % base.width));
-            }
+    if (diff_lines) |lines| {
+        lines.addLine(@intCast(base_pixel_offset / base.width));
+    }
+
+    if (diff_cols) |cols| {
+        cols.addCol(@intCast(base_pixel_offset % base.width));
+    }
+}
+
+/// Compares one vector of pixels. Fully opaque pairs are decided by the vector
+/// kernel, the other ones go through the scalar path that blends with white.
+inline fn processVector(
+    comptime N: comptime_int,
+    base_vec: @Vector(N, u32),
+    comp_vec: @Vector(N, u32),
+    base_offset: usize,
+    comp_offset: usize,
+    base: *const Image,
+    comp: *const Image,
+    diff_output: *?Image,
+    diff_count: *u32,
+    diff_lines: ?*DiffLines,
+    diff_cols: ?*DiffCols,
+    ignore_regions: ?[]const IgnoreRegion,
+    max_delta: i64,
+    sum_threshold: u64,
+    options: DiffOptions,
+) !void {
+    const Bits = std.meta.Int(.unsigned, N);
+    const diff_mask = base_vec != comp_vec;
+    if (!@reduce(.Or, diff_mask)) return;
+
+    const opaque_mask = (base_vec & comp_vec) >= @as(@Vector(N, u32), @splat(0xFF000000));
+    const exceeds_mask = color_delta.opaqueDeltaExceeds(N, base_vec, comp_vec, sum_threshold);
+
+    const opaque_bits: Bits = @bitCast(opaque_mask);
+    var pending: Bits = @as(Bits, @bitCast(diff_mask)) & (@as(Bits, @bitCast(exceeds_mask)) | ~opaque_bits);
+    while (pending != 0) : (pending &= pending - 1) {
+        const i: usize = @ctz(pending);
+        if ((opaque_bits >> @intCast(i)) & 1 != 0) {
+            recordDifference(base_offset + i, comp_offset + i, base, comp, diff_output, diff_count, diff_lines, diff_cols, ignore_regions, options);
+        } else {
+            try processPixelDifference(
+                base_offset + i,
+                comp_offset + i,
+                base.data[base_offset + i],
+                comp.data[comp_offset + i],
+                base,
+                comp,
+                diff_output,
+                diff_count,
+                diff_lines,
+                diff_cols,
+                ignore_regions,
+                max_delta,
+                options,
+            );
         }
     }
 }
@@ -367,49 +372,21 @@ inline fn increment_coords_by(x: *u32, y: *u32, step: u32, width: u32) void {
     }
 }
 
-pub noinline fn compareSameLayouts(base: *const Image, comp: *const Image, diff_output: *?Image, diff_count: *u32, diff_lines: ?*DiffLines, diff_cols: ?*DiffCols, ignore_regions: ?[]u64, max_delta: i64, options: DiffOptions) !void {
+pub noinline fn compareSameLayouts(base: *const Image, comp: *const Image, diff_output: *?Image, diff_count: *u32, diff_lines: ?*DiffLines, diff_cols: ?*DiffCols, ignore_regions: ?[]const IgnoreRegion, max_delta: i64, options: DiffOptions) !void {
     const size = (base.height * base.width);
     const base_data = base.data;
     const comp_data = comp.data;
 
     const SIMD_SIZE = std.simd.suggestVectorLength(u32) orelse if (HAS_AVX512f) 16 else if (HAS_NEON) 8 else 4;
     const simd_end = (size / SIMD_SIZE) * SIMD_SIZE;
+    const sum_threshold = color_delta.sumThreshold(max_delta);
 
     var offset: usize = 0;
     while (offset < simd_end) : (offset += SIMD_SIZE) {
         const base_vec: @Vector(SIMD_SIZE, u32) = base_data[offset .. offset + SIMD_SIZE][0..SIMD_SIZE].*;
         const comp_vec: @Vector(SIMD_SIZE, u32) = comp_data[offset .. offset + SIMD_SIZE][0..SIMD_SIZE].*;
 
-        const diff_mask = base_vec != comp_vec;
-        if (@reduce(.Or, diff_mask)) {
-            // Zig 0.16 requires comptime-known vector indices; copy to arrays first.
-            const mask_arr: [SIMD_SIZE]bool = diff_mask;
-            const base_arr: [SIMD_SIZE]u32 = base_vec;
-            const comp_arr: [SIMD_SIZE]u32 = comp_vec;
-            for (0..SIMD_SIZE) |i| {
-                if (mask_arr[i]) {
-                    const pixel_offset = offset + i;
-                    const base_color = base_arr[i];
-                    const comp_color = comp_arr[i];
-
-                    try processPixelDifference(
-                        pixel_offset,
-                        pixel_offset,
-                        base_color,
-                        comp_color,
-                        base,
-                        comp,
-                        diff_output,
-                        diff_count,
-                        diff_lines,
-                        diff_cols,
-                        ignore_regions,
-                        max_delta,
-                        options,
-                    );
-                }
-            }
-        }
+        try processVector(SIMD_SIZE, base_vec, comp_vec, offset, offset, base, comp, diff_output, diff_count, diff_lines, diff_cols, ignore_regions, max_delta, sum_threshold, options);
     }
 
     const width_usize: usize = base.width;
@@ -442,7 +419,7 @@ pub noinline fn compareSameLayouts(base: *const Image, comp: *const Image, diff_
     }
 }
 
-pub fn compareDifferentLayouts(base: *const Image, comp: *const Image, diff_output: *?Image, diff_count: *u32, diff_lines: ?*DiffLines, diff_cols: ?*DiffCols, ignore_regions: ?[]u64, max_delta: i64, options: DiffOptions) !void {
+pub fn compareDifferentLayouts(base: *const Image, comp: *const Image, diff_output: *?Image, diff_count: *u32, diff_lines: ?*DiffLines, diff_cols: ?*DiffCols, ignore_regions: ?[]const IgnoreRegion, max_delta: i64, options: DiffOptions) !void {
     const base_size = (base.height * base.width);
     const base_data = base.data;
     const comp_data = comp.data;
@@ -457,43 +434,14 @@ pub fn compareDifferentLayouts(base: *const Image, comp: *const Image, diff_outp
     var base_offset: usize = 0;
     var comp_offset: usize = 0;
     const Vec = @Vector(SIMD_SIZE, u32);
+    const sum_threshold = color_delta.sumThreshold(max_delta);
     var y: u32 = 0;
     for (0..min_height) |_| {
         for (0..steps) |_| {
             const base_vec: Vec = base_data[base_offset .. base_offset + SIMD_SIZE][0..SIMD_SIZE].*;
             const comp_vec: Vec = comp_data[comp_offset .. comp_offset + SIMD_SIZE][0..SIMD_SIZE].*;
 
-            const diff_mask = base_vec != comp_vec;
-            if (@reduce(.Or, diff_mask)) {
-                // Zig 0.16 requires comptime-known vector indices; copy to arrays first.
-                const mask_arr: [SIMD_SIZE]bool = diff_mask;
-                const base_arr: [SIMD_SIZE]u32 = base_vec;
-                const comp_arr: [SIMD_SIZE]u32 = comp_vec;
-                for (0..SIMD_SIZE) |i| {
-                    if (mask_arr[i]) {
-                        const base_pixel_offset = base_offset + i;
-                        const comp_pixel_offset = comp_offset + i;
-                        const base_color = base_arr[i];
-                        const comp_color = comp_arr[i];
-
-                        try processPixelDifference(
-                            base_pixel_offset,
-                            comp_pixel_offset,
-                            base_color,
-                            comp_color,
-                            base,
-                            comp,
-                            diff_output,
-                            diff_count,
-                            diff_lines,
-                            diff_cols,
-                            ignore_regions,
-                            max_delta,
-                            options,
-                        );
-                    }
-                }
-            }
+            try processVector(SIMD_SIZE, base_vec, comp_vec, base_offset, comp_offset, base, comp, diff_output, diff_count, diff_lines, diff_cols, ignore_regions, max_delta, sum_threshold, options);
 
             base_offset += SIMD_SIZE;
             comp_offset += SIMD_SIZE;
@@ -636,7 +584,7 @@ extern fn odiffRVV(
     diffcol: u32,
 ) u32;
 
-pub noinline fn compareRVV(base: *const Image, comp: *const Image, diff_output: *?Image, diff_count: *u32, diff_lines: ?*DiffLines, ignore_regions: ?[]u64, max_delta: f64, options: DiffOptions) !void {
+pub noinline fn compareRVV(base: *const Image, comp: *const Image, diff_output: *?Image, diff_count: *u32, diff_lines: ?*DiffLines, ignore_regions: ?[]const IgnoreRegion, max_delta: f64, options: DiffOptions) !void {
     _ = ignore_regions;
     const basePtr: [*]const u32 = @ptrCast(@alignCast(base.data));
     const compPtr: [*]const u32 = @ptrCast(@alignCast(comp.data));

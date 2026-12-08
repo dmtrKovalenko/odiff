@@ -149,3 +149,51 @@ pub noinline fn calculatePixelColorDeltaSimd(pixel_a: u32, pixel_b: u32) i64 {
 
     return (y_diff * y_diff * Y_WEIGHT + i_diff * i_diff * I_WEIGHT + q_diff * q_diff * Q_WEIGHT) >> (2 * COLOR_DELTA_SIMD_SHIFT);
 }
+
+fn fixedPoint(comptime value: f64) comptime_int {
+    return @intFromFloat(@round(value * SHIFTED_1));
+}
+
+/// The smallest weighted sum, before the final shift, that calculatePixelColorDeltaSimd
+/// turns into a delta above `max_delta`.
+pub fn sumThreshold(max_delta: i64) u64 {
+    const above: u128 = @as(u128, @intCast(@max(max_delta, 0))) + 1;
+    return @intCast(@min(above << (2 * COLOR_DELTA_SIMD_SHIFT), std.math.maxInt(u64)));
+}
+
+/// For every lane: whether calculatePixelColorDeltaSimd(base, comp) > max_delta, with
+/// `sum_threshold` = sumThreshold(max_delta). The answer is exact, but only for lanes
+/// where both pixels are fully opaque. Such pixels need no blending, so the YIQ
+/// differences are linear in the channel differences and fit into 32 bits.
+pub inline fn opaqueDeltaExceeds(
+    comptime N: comptime_int,
+    base: @Vector(N, u32),
+    comp: @Vector(N, u32),
+    sum_threshold: u64,
+) @Vector(N, bool) {
+    const I32 = @Vector(N, i32);
+    const U32 = @Vector(N, u32);
+    const U64 = @Vector(N, u64);
+    const Shift = @Vector(N, u5);
+    const byte: U32 = @splat(0xFF);
+
+    const dr = @as(I32, @intCast(base & byte)) - @as(I32, @intCast(comp & byte));
+    const dg = @as(I32, @intCast((base >> @as(Shift, @splat(8))) & byte)) - @as(I32, @intCast((comp >> @as(Shift, @splat(8))) & byte));
+    const db = @as(I32, @intCast((base >> @as(Shift, @splat(16))) & byte)) - @as(I32, @intCast((comp >> @as(Shift, @splat(16))) & byte));
+
+    // |y| <= 255 * 4096 * 1.0, |i| <= 255 * 4096 * 1.2, |q| <= 255 * 4096 * 1.05
+    const y = dr * @as(I32, @splat(fixedPoint(YIQ_Y_R_COEFF))) + dg * @as(I32, @splat(fixedPoint(YIQ_Y_G_COEFF))) + db * @as(I32, @splat(fixedPoint(YIQ_Y_B_COEFF)));
+    const i = dr * @as(I32, @splat(fixedPoint(YIQ_I_R_COEFF))) + dg * @as(I32, @splat(fixedPoint(YIQ_I_G_COEFF))) + db * @as(I32, @splat(fixedPoint(YIQ_I_B_COEFF)));
+    const q = dr * @as(I32, @splat(fixedPoint(YIQ_Q_R_COEFF))) + dg * @as(I32, @splat(fixedPoint(YIQ_Q_G_COEFF))) + db * @as(I32, @splat(fixedPoint(YIQ_Q_B_COEFF)));
+
+    const abs_y: U32 = @abs(y);
+    const abs_i: U32 = @abs(i);
+    const abs_q: U32 = @abs(q);
+
+    // |v| * weight still fits into u32, so each term is one widening multiply
+    const sum = @as(U64, abs_y * @as(U32, @splat(fixedPoint(YIQ_Y_WEIGHT)))) * @as(U64, abs_y) +
+        @as(U64, abs_i * @as(U32, @splat(fixedPoint(YIQ_I_WEIGHT)))) * @as(U64, abs_i) +
+        @as(U64, abs_q * @as(U32, @splat(fixedPoint(YIQ_Q_WEIGHT)))) * @as(U64, abs_q);
+
+    return sum >= @as(U64, @splat(sum_threshold));
+}

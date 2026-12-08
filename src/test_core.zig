@@ -277,36 +277,44 @@ test "layoutDifference: diff images with different layouts (2)" {
 }
 
 // Bug pinning https://github.com/dmtrKovalenko/odiff/issues/149
-test "unrollIgnoreRegions: should only mark rectangular region pixels, not entire linear range (bug #149)" {
-    var gpa: std.heap.DebugAllocator(.{}) = .init;
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    const width: u32 = 100;
+test "isInIgnoreRegion: should only mark rectangular region pixels, not entire linear range (bug #149)" {
     const regions = [_]diff.IgnoreRegion{
         .{ .x1 = 70, .y1 = 50, .x2 = 90, .y2 = 52 },
     };
 
-    const unrolled = try diff.unrollIgnoreRegions(width, &regions, allocator);
-    defer if (unrolled) |u| allocator.free(u);
+    // inside the rectangle, corners included
+    try expect(diff.isInIgnoreRegion(75, 50, &regions));
+    try expect(diff.isInIgnoreRegion(80, 51, &regions));
+    try expect(diff.isInIgnoreRegion(85, 52, &regions));
+    try expect(diff.isInIgnoreRegion(70, 50, &regions));
+    try expect(diff.isInIgnoreRegion(90, 52, &regions));
 
-    // Test pixels that SHOULD be ignored (inside the rectangle)
-    const pixel_inside_1 = (50 * width) + 75; // (75, 50) - inside rectangle
-    const pixel_inside_2 = (51 * width) + 80; // (80, 51) - inside rectangle
-    const pixel_inside_3 = (52 * width) + 85; // (85, 52) - inside rectangle
+    // outside the rectangle but within its linear range of offsets
+    try expect(!diff.isInIgnoreRegion(10, 50, &regions));
+    try expect(!diff.isInIgnoreRegion(10, 51, &regions));
+    try expect(!diff.isInIgnoreRegion(10, 52, &regions));
+    try expect(!diff.isInIgnoreRegion(69, 51, &regions));
+    try expect(!diff.isInIgnoreRegion(91, 51, &regions));
+    try expect(!diff.isInIgnoreRegion(80, 49, &regions));
+    try expect(!diff.isInIgnoreRegion(80, 53, &regions));
+}
 
-    try expect(diff.isInIgnoreRegion(pixel_inside_1, unrolled));
-    try expect(diff.isInIgnoreRegion(pixel_inside_2, unrolled));
-    try expect(diff.isInIgnoreRegion(pixel_inside_3, unrolled));
+test "ignore region wider than the image does not reach into the next row" {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
 
-    // Test pixels that should NOT be ignored (outside the rectangle but within linear range)
-    const pixel_outside_left_row51 = (51 * width) + 10; // (10, 51) - LEFT side, OUTSIDE rectangle
-    const pixel_outside_left_row52 = (52 * width) + 10; // (10, 52) - LEFT side, OUTSIDE rectangle
-    const pixel_outside_left_row50 = (50 * width) + 10; // (10, 50) - LEFT side, OUTSIDE rectangle
+    // 4x3, every pixel differs
+    var base_pixels = [_]u32{0xFF000000} ** 12;
+    var comp_pixels = [_]u32{0xFFFFFFFF} ** 12;
+    const base = image_io.Image{ .data = &base_pixels, .len = 12, .width = 4, .height = 3 };
+    const comp = image_io.Image{ .data = &comp_pixels, .len = 12, .width = 4, .height = 3 };
 
-    try expect(!diff.isInIgnoreRegion(pixel_outside_left_row50, unrolled));
-    try expect(!diff.isInIgnoreRegion(pixel_outside_left_row51, unrolled));
-    try expect(!diff.isInIgnoreRegion(pixel_outside_left_row52, unrolled));
+    // row 0 from x = 2 on; x2 is past the right edge
+    const regions = [_]diff.IgnoreRegion{.{ .x1 = 2, .y1 = 0, .x2 = 5, .y2 = 0 }};
+    const options = diff.DiffOptions{ .ignore_regions = &regions, .capture_diff = false };
+    _, const diff_count, _, _, _ = try diff.compare(&base, &comp, options, allocator);
+    try expectEqual(@as(u32, 10), diff_count);
 }
 
 test "diff_cols: captures ordered distinct column indexes with different pixels" {

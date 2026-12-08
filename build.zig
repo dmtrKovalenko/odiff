@@ -218,6 +218,8 @@ pub fn linkDeps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             },
             else => {
                 module.linkSystemLibrary("spng", .{});
+                // png.zig calls zlib directly for the parallel encoder
+                module.linkSystemLibrary("z", .{});
                 module.linkSystemLibrary("jpeg", .{});
                 module.linkSystemLibrary("tiff", .{});
             },
@@ -231,6 +233,13 @@ pub fn linkDeps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .tiff = .{},
             .webp = .{},
         }) catch @panic("Failed to link required dependencies, please create an issue on the repo :)");
+
+        // png.zig calls zlib directly for the parallel encoder: link the zlib that imgz
+        // gives to libspng, which also makes zlib.h visible
+        const imgz = b.dependencyFromBuildZig(Imgz, .{ .target = target, .optimize = optimize }).builder;
+        if (imgz.lazyDependency("zlib", .{ .target = target, .optimize = optimize })) |zlib_dep| {
+            module.linkLibrary(zlib_dep.artifact("z"));
+        }
     }
 }
 
