@@ -120,10 +120,10 @@ test "server: end-to-end different images show pixel diff" {
     try expect(obj.get("reason") != null);
     try expect(std.mem.eql(u8, "pixel-diff", obj.get("reason").?.string));
     try expect(obj.get("diffCount").?.integer > 0);
-    try expectDiffPercentages(obj, 510, 234);
+    try expectDiffPercentage(obj, 510, 234);
 }
 
-test "server: pixel diff keeps two-decimal percentage and emits the exact ratio" {
+test "server: pixel diff percentage is not rounded" {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
@@ -151,7 +151,7 @@ test "server: pixel diff keeps two-decimal percentage and emits the exact ratio"
     _ = try readLineFromPipe(stdout, &ready_buf);
 
     // 25 differing pixels on a 510x234 image:
-    // 100 * 25 / (510 * 234) = 0.020948550360315066, which rounds to 0.02.
+    // 100 * 25 / (510 * 234) = 0.020948550360315066, not 0.02.
     const request =
         \\{"requestId":30,"base":"test/png/orange.png","compare":"test/png/orange_changed.png","output":"images/gen/test_diff_exact.png","options":{"threshold":0.5}}
         \\
@@ -169,15 +169,14 @@ test "server: pixel diff keeps two-decimal percentage and emits the exact ratio"
     try expect(obj.get("match").?.bool == false);
     try expect(std.mem.eql(u8, "pixel-diff", obj.get("reason").?.string));
     try expect(obj.get("diffCount").?.integer == 25);
-    try expectDiffPercentages(obj, 510, 234);
+    try expectDiffPercentage(obj, 510, 234);
 
-    const rounded = try jsonNumber(obj.get("diffPercentage").?);
-    const exact = try jsonNumber(obj.get("diffPercentageExact").?);
-    try testing.expectApproxEqAbs(@as(f64, 0.02), rounded, 1e-12);
-    try expect(exact != rounded);
+    // Not rounded to 0.02.
+    const percentage = try jsonNumber(obj.get("diffPercentage").?);
+    try expect(percentage != 0.02);
 }
 
-test "server: diff lines and cols include the unrounded percentage" {
+test "server: diff lines and cols keep the unrounded percentage" {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
@@ -223,12 +222,11 @@ test "server: diff lines and cols include the unrounded percentage" {
     try expect(obj.get("diffCount").?.integer == 25);
     try expect(obj.get("diffLines").?.array.items.len > 0);
     try expect(obj.get("diffCols").?.array.items.len > 0);
-    try expectDiffPercentages(obj, 510, 234);
+    try expectDiffPercentage(obj, 510, 234);
 
-    const rounded = try jsonNumber(obj.get("diffPercentage").?);
-    const exact = try jsonNumber(obj.get("diffPercentageExact").?);
-    try testing.expectApproxEqAbs(@as(f64, 0.02), rounded, 1e-12);
-    try expect(exact != rounded);
+    // Not rounded to 0.02.
+    const percentage = try jsonNumber(obj.get("diffPercentage").?);
+    try expect(percentage != 0.02);
 }
 
 fn jsonNumber(value: std.json.Value) !f64 {
@@ -239,18 +237,12 @@ fn jsonNumber(value: std.json.Value) !f64 {
     };
 }
 
-fn expectDiffPercentages(obj: std.json.ObjectMap, width: u64, height: u64) !void {
+fn expectDiffPercentage(obj: std.json.ObjectMap, width: u64, height: u64) !void {
     const diff_count: u64 = @intCast(obj.get("diffCount").?.integer);
-    const exact = try jsonNumber(obj.get("diffPercentageExact").?);
-    const rounded = try jsonNumber(obj.get("diffPercentage").?);
-    const expected_exact = 100.0 * @as(f64, @floatFromInt(diff_count)) /
+    const percentage = try jsonNumber(obj.get("diffPercentage").?);
+    const expected = 100.0 * @as(f64, @floatFromInt(diff_count)) /
         (@as(f64, @floatFromInt(width)) * @as(f64, @floatFromInt(height)));
-    try testing.expectApproxEqAbs(expected_exact, exact, 1e-12);
-
-    var rounded_buf: [64]u8 = undefined;
-    const rounded_text = try std.fmt.bufPrint(&rounded_buf, "{d:.2}", .{expected_exact});
-    const expected_rounded = try std.fmt.parseFloat(f64, rounded_text);
-    try testing.expectApproxEqAbs(expected_rounded, rounded, 1e-12);
+    try testing.expectApproxEqAbs(expected, percentage, 1e-12);
 }
 
 test "server: ignore regions support" {

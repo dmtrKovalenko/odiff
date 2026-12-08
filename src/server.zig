@@ -60,8 +60,8 @@ const ResponseWriter = struct {
         var buf: [1024]u8 = undefined;
         const response = try std.fmt.bufPrint(
             &buf,
-            "{{\"requestId\":{d},\"match\":false,\"reason\":\"pixel-diff\",\"diffCount\":{d},\"diffPercentage\":{d:.2},\"diffPercentageExact\":{d}}}\n",
-            .{ request_id.integer, diff_count, diff_percentage, diff_percentage },
+            "{{\"requestId\":{d},\"match\":false,\"reason\":\"pixel-diff\",\"diffCount\":{d},\"diffPercentage\":{d}}}\n",
+            .{ request_id.integer, diff_count, diff_percentage },
         );
         try self.writeAll(response);
     }
@@ -82,8 +82,8 @@ const ResponseWriter = struct {
         const writer = &response.writer;
 
         try writer.print(
-            "{{\"requestId\":{d},\"match\":false,\"reason\":\"pixel-diff\",\"diffCount\":{d},\"diffPercentage\":{d:.2},\"diffPercentageExact\":{d}",
-            .{ request_id.integer, diff_count, diff_percentage, diff_percentage },
+            "{{\"requestId\":{d},\"match\":false,\"reason\":\"pixel-diff\",\"diffCount\":{d},\"diffPercentage\":{d}",
+            .{ request_id.integer, diff_count, diff_percentage },
         );
 
         if (diff_lines) |lines| {
