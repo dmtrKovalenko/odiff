@@ -218,6 +218,8 @@ pub fn linkDeps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             },
             else => {
                 module.linkSystemLibrary("spng", .{});
+                // png.zig calls zlib directly for the parallel encoder
+                module.linkSystemLibrary("z", .{});
                 module.linkSystemLibrary("jpeg", .{});
                 module.linkSystemLibrary("tiff", .{});
             },
