@@ -297,6 +297,20 @@ inline fn recordDifference(
     }
 }
 
+/// One bit for each lane of the mask, lane 0 in the lowest bit. The bits above
+/// lane N - 1 are zero. This uses plain integer lanes and not a @bitCast of the
+/// bool vector: with the @bitCast, Debug builds for x86_64 sometimes saw a set
+/// bit above the last lane.
+inline fn maskBits(comptime N: comptime_int, mask: @Vector(N, bool)) u32 {
+    comptime std.debug.assert(N <= 32);
+    const lane_bits: @Vector(N, u32) = comptime blk: {
+        var bits: [N]u32 = undefined;
+        for (&bits, 0..) |*bit, lane| bit.* = @as(u32, 1) << lane;
+        break :blk bits;
+    };
+    return @reduce(.Or, @select(u32, mask, lane_bits, @as(@Vector(N, u32), @splat(0))));
+}
+
 /// Compares one vector of pixels. Fully opaque pairs are decided by the vector
 /// kernel, the other ones go through the scalar path that blends with white.
 inline fn processVector(
@@ -316,15 +330,14 @@ inline fn processVector(
     sum_threshold: u64,
     options: DiffOptions,
 ) !void {
-    const Bits = std.meta.Int(.unsigned, N);
     const diff_mask = base_vec != comp_vec;
     if (!@reduce(.Or, diff_mask)) return;
 
     const opaque_mask = (base_vec & comp_vec) >= @as(@Vector(N, u32), @splat(0xFF000000));
     const exceeds_mask = color_delta.opaqueDeltaExceeds(N, base_vec, comp_vec, sum_threshold);
 
-    const opaque_bits: Bits = @bitCast(opaque_mask);
-    var pending: Bits = @as(Bits, @bitCast(diff_mask)) & (@as(Bits, @bitCast(exceeds_mask)) | ~opaque_bits);
+    const opaque_bits = maskBits(N, opaque_mask);
+    var pending: u32 = maskBits(N, diff_mask) & (maskBits(N, exceeds_mask) | ~opaque_bits);
     while (pending != 0) : (pending &= pending - 1) {
         const i: usize = @ctz(pending);
         if ((opaque_bits >> @intCast(i)) & 1 != 0) {
