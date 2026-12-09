@@ -108,7 +108,7 @@ const Band = struct {
         self.raw_len = (row_bytes + 1) * self.row_count;
 
         var stream = std.mem.zeroes(z.z_stream);
-        if (z.deflateInit2_(&stream, 1, z.Z_DEFLATED, -15, 8, z.Z_DEFAULT_STRATEGY, z.ZLIB_VERSION, @sizeOf(z.z_stream)) != z.Z_OK)
+        if (z.deflateInit2_(&stream, 2, z.Z_DEFLATED, -15, 8, z.Z_DEFAULT_STRATEGY, z.ZLIB_VERSION, @sizeOf(z.z_stream)) != z.Z_OK)
             return error.EncoderFailure;
         defer _ = z.deflateEnd(&stream);
 
@@ -293,7 +293,7 @@ fn encoderContext(img: Image) !*c.spng_ctx {
     // - Disable filtering (already fast, increases file size but maximizes speed)
     // - Set compression level to 1 (3x faster with only ~10% file size increase)
     if (c.spng_set_option(ctx, c.SPNG_FILTER_CHOICE, c.SPNG_DISABLE_FILTERING) != 0) return error.EncoderFailure;
-    if (c.spng_set_option(ctx, c.SPNG_IMG_COMPRESSION_LEVEL, 1) != 0) return error.EncoderFailure;
+    if (c.spng_set_option(ctx, c.SPNG_IMG_COMPRESSION_LEVEL, 2) != 0) return error.EncoderFailure;
 
     return ctx;
 }
