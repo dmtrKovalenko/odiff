@@ -316,18 +316,19 @@ inline fn processVector(
     sum_threshold: u64,
     options: DiffOptions,
 ) !void {
-    const Bits = std.meta.Int(.unsigned, N);
     const diff_mask = base_vec != comp_vec;
     if (!@reduce(.Or, diff_mask)) return;
 
     const opaque_mask = (base_vec & comp_vec) >= @as(@Vector(N, u32), @splat(0xFF000000));
     const exceeds_mask = color_delta.opaqueDeltaExceeds(N, base_vec, comp_vec, sum_threshold);
 
-    const opaque_bits: Bits = @bitCast(opaque_mask);
-    var pending: Bits = @as(Bits, @bitCast(diff_mask)) & (@as(Bits, @bitCast(exceeds_mask)) | ~opaque_bits);
-    while (pending != 0) : (pending &= pending - 1) {
-        const i: usize = @ctz(pending);
-        if ((opaque_bits >> @intCast(i)) & 1 != 0) {
+    const different: [N]bool = diff_mask;
+    const opaque_lanes: [N]bool = opaque_mask;
+    const exceeds: [N]bool = exceeds_mask;
+    for (different, opaque_lanes, exceeds, 0..) |changed, is_opaque, over_threshold, i| {
+        if (!changed) continue;
+        if (is_opaque) {
+            if (!over_threshold) continue;
             recordDifference(base_offset + i, comp_offset + i, base, comp, diff_output, diff_count, diff_lines, diff_cols, ignore_regions, options);
         } else {
             try processPixelDifference(
