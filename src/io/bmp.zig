@@ -98,7 +98,7 @@ inline fn convertBGR24ToARGB_Vec4(bgr_data: []const u8, data_offset: usize, argb
 }
 
 // Vectorized BGRA to ARGB conversion for 32-bit BMP
-inline fn convertBGRA32ToARGB_Vec4(bgra_data: []const u8, data_offset: usize, argb_data: []u32, pixel_idx: usize) void {
+inline fn convertBGRA32ToARGB_Vec4(bgra_data: []const u8, data_offset: usize, argb_data: []u32, pixel_idx: usize, alpha_fill: u32) void {
     if (pixel_idx + 4 > argb_data.len or data_offset + 16 > bgra_data.len) return;
 
     // Load 4 BGRA pixels (16 bytes)
@@ -113,7 +113,7 @@ inline fn convertBGRA32ToARGB_Vec4(bgra_data: []const u8, data_offset: usize, ar
         const a = bgra_bytes[i * 4 + 3];
 
         // Convert BGRA to RGBA, the byte order every other loader produces
-        argb_data[pixel_idx + i] = (@as(u32, a) << 24) | (@as(u32, b) << 16) | (@as(u32, g) << 8) | @as(u32, r);
+        argb_data[pixel_idx + i] = alpha_fill | (@as(u32, a) << 24) | (@as(u32, b) << 16) | (@as(u32, g) << 8) | @as(u32, r);
     }
 }
 
@@ -122,7 +122,12 @@ inline fn calculateRowPadding(width: u32, bytes_per_pixel: u8) u32 {
     return (4 - (row_size % 4)) % 4;
 }
 
-fn loadImage24Data(data: []const u8, offset: usize, width: u32, height: u32, allocator: std.mem.Allocator) ![]u32 {
+/// Rows are stored from the bottom up, unless the height in the header is negative
+inline fn imageRow(stored_row: u32, height: u32, top_down: bool) u32 {
+    return if (top_down) stored_row else height - 1 - stored_row;
+}
+
+fn loadImage24Data(data: []const u8, offset: usize, width: u32, height: u32, top_down: bool, allocator: std.mem.Allocator) ![]u32 {
     const pixel_count = width * height;
     const argb_data = try allocator.alloc(u32, pixel_count);
     errdefer allocator.free(argb_data);
@@ -130,13 +135,13 @@ fn loadImage24Data(data: []const u8, offset: usize, width: u32, height: u32, all
     const row_padding = (4 - (width * 3 % 4)) & 3;
     var data_offset = offset;
 
-    // BMP stores pixels bottom-up
-    var y: i32 = @as(i32, @intCast(height)) - 1;
-    while (y >= 0) : (y -= 1) {
+    var stored_row: u32 = 0;
+    while (stored_row < height) : (stored_row += 1) {
+        const y = imageRow(stored_row, height, top_down);
         var x: u32 = 0;
         while (x < width) {
             const pixels_remaining = width - x;
-            const pixel_index = (@as(u32, @intCast(y)) * width) + x;
+            const pixel_index = (y * width) + x;
 
             if (pixels_remaining >= 4 and data_offset + 12 <= data.len) {
                 // Use SIMD for 4 pixels at once
@@ -168,23 +173,27 @@ fn loadImage24Data(data: []const u8, offset: usize, width: u32, height: u32, all
     return argb_data;
 }
 
-fn loadImage32Data(data: []const u8, offset: usize, width: u32, height: u32, allocator: std.mem.Allocator) ![]u32 {
+fn loadImage32Data(data: []const u8, offset: usize, width: u32, height: u32, top_down: bool, has_alpha: bool, allocator: std.mem.Allocator) ![]u32 {
     const pixel_count = width * height;
     const argb_data = try allocator.alloc(u32, pixel_count);
     errdefer allocator.free(argb_data);
 
     var data_offset = offset;
 
-    var y: i32 = @as(i32, @intCast(height)) - 1;
-    while (y >= 0) : (y -= 1) {
+    // An unused 4th byte is often 0, which would make the pixel transparent
+    const alpha_fill: u32 = if (has_alpha) 0 else 255 << 24;
+
+    var stored_row: u32 = 0;
+    while (stored_row < height) : (stored_row += 1) {
+        const y = imageRow(stored_row, height, top_down);
         var x: u32 = 0;
         while (x < width) {
             const pixels_remaining = width - x;
-            const pixel_index = (@as(u32, @intCast(y)) * width) + x;
+            const pixel_index = (y * width) + x;
 
             if (pixels_remaining >= 4 and data_offset + 16 <= data.len) {
                 // Use SIMD for 4 pixels at once
-                convertBGRA32ToARGB_Vec4(data, data_offset, argb_data, pixel_index);
+                convertBGRA32ToARGB_Vec4(data, data_offset, argb_data, pixel_index, alpha_fill);
                 x += 4;
                 data_offset += 16;
             } else {
@@ -201,7 +210,7 @@ fn loadImage32Data(data: []const u8, offset: usize, width: u32, height: u32, all
                 const b = (@as(u32, b_byte) & 255) << 16;
                 const a = (@as(u32, a_byte) & 255) << 24;
 
-                argb_data[pixel_index] = a | b | g | r;
+                argb_data[pixel_index] = alpha_fill | a | b | g | r;
                 x += 1;
                 data_offset += 4;
             }
@@ -209,6 +218,15 @@ fn loadImage32Data(data: []const u8, offset: usize, width: u32, height: u32, all
     }
 
     return argb_data;
+}
+
+/// The 4th byte of a 32-bit pixel is alpha only when the header says so with an alpha mask,
+/// otherwise it is unused. BI_RGB has no masks, and only BITMAPV3INFOHEADER (56 bytes)
+/// and later headers have a mask for alpha.
+fn hasAlphaChannel(data: []const u8, info_header: BitmapInfoHeader) !bool {
+    if (info_header.bi_compression != @intFromEnum(BiCompression.BI_BITFIELDS)) return false;
+    if (info_header.bi_size < 56) return false;
+    return try readU32LE(data, 66) != 0;
 }
 
 pub fn load(allocator: std.mem.Allocator, file_data: []const u8) !io.Image {
@@ -260,14 +278,15 @@ pub fn load(allocator: std.mem.Allocator, file_data: []const u8) !io.Image {
     // Get absolute dimensions (handle negative height)
     const width = @as(u32, @intCast(@abs(info_header.bi_width)));
     const height = @as(u32, @intCast(@abs(info_header.bi_height)));
+    const top_down = info_header.bi_height < 0;
 
     // Use the pixel data offset from the file header
     const pixel_offset = file_header.bf_off_bits;
 
     // Load pixel data based on bit depth
     const pixel_data = switch (info_header.bi_bit_count) {
-        24 => try loadImage24Data(file_data, pixel_offset, width, height, allocator),
-        32 => try loadImage32Data(file_data, pixel_offset, width, height, allocator),
+        24 => try loadImage24Data(file_data, pixel_offset, width, height, top_down, allocator),
+        32 => try loadImage32Data(file_data, pixel_offset, width, height, top_down, try hasAlphaChannel(file_data, info_header), allocator),
         else => return BmpError.UnsupportedBitDepth,
     };
 
