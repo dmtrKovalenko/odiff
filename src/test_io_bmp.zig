@@ -84,3 +84,31 @@ test "BMP: reads the same pixels as a PNG of the same image" {
 
     try testing.expectEqualSlices(u32, png_img.slice(), bmp_img.slice());
 }
+
+test "BMP: the unused byte of 32-bit pixels is not alpha" {
+    // colors-32bit.bmp has no alpha channel and 0 in the 4th byte of every pixel
+    var bmp_img = try loadImage("test/bmp/colors-32bit.bmp");
+    defer bmp_img.deinit(testing_allocator);
+    var png_img = try loadImage("test/bmp/colors.png");
+    defer png_img.deinit(testing_allocator);
+
+    try testing.expectEqualSlices(u32, png_img.slice(), bmp_img.slice());
+}
+
+test "BMP: keeps alpha when the header has a mask for it" {
+    var bmp_img = try loadImage("test/bmp/colors-alpha.bmp");
+    defer bmp_img.deinit(testing_allocator);
+    var png_img = try loadImage("test/bmp/colors-alpha.png");
+    defer png_img.deinit(testing_allocator);
+
+    try testing.expectEqualSlices(u32, png_img.slice(), bmp_img.slice());
+}
+
+test "BMP: reads top-down images, the ones with a negative height" {
+    var bmp_img = try loadImage("test/bmp/colors-top-down.bmp");
+    defer bmp_img.deinit(testing_allocator);
+    var png_img = try loadImage("test/bmp/colors.png");
+    defer png_img.deinit(testing_allocator);
+
+    try testing.expectEqualSlices(u32, png_img.slice(), bmp_img.slice());
+}
